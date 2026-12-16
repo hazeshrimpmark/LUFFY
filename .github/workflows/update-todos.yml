@@ -1,0 +1,210 @@
+name: Update TODO README
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-todo-readme:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out dev
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Update README TODO section
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from collections import defaultdict
+          from pathlib import Path
+
+          ROOT = Path(os.getcwd())
+          README = ROOT / "README.md"
+          TITLE = "### 📝 Complete TODO List"
+          ITEM_RE = re.compile(
+              r"^- \[ \] \*\*(?P<path>.+?):(?P<line>\d+)\*\* - (?P<text>.*?)\s*$"
+          )
+          TODO_RE = re.compile(r"^\s*#\s*TODO\b\s*(?P<tail>.*)$", re.IGNORECASE)
+
+          def run(cmd):
+              result = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True)
+              if result.returncode != 0:
+                  print("Command failed:", " ".join(cmd))
+                  print(result.stdout)
+                  print(result.stderr)
+                  raise SystemExit(result.returncode)
+              return result.stdout
+
+          def parse_todos(text):
+              todos = []
+              for line_number, line in enumerate(text.splitlines(), start=1):
+                  match = TODO_RE.match(line)
+                  if not match:
+                      continue
+                  tail = match.group("tail").strip()
+                  tail = re.sub(r"^:\s*", "", tail)
+                  tail = re.sub(r"\s+", " ", tail).strip()
+                  todos.append((line_number, tail))
+              return todos
+
+          def normalize(text):
+              return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+          run(["git", "fetch", "origin", "main:refs/remotes/origin/main", "--force"])
+          run(["git", "fetch", "origin", "dev:refs/remotes/origin/dev", "--force"])
+
+          changed_files = [
+              path for path in run(["git", "diff", "--name-only", "origin/main", "origin/dev"]).splitlines()
+              if path.endswith(".py")
+          ]
+          print("Changed Python files between main and dev:", changed_files)
+
+          all_python_files = [
+              path for path in Path(".").rglob("*.py")
+              if ".git" not in path.parts
+          ]
+          total_todos = 0
+          for path in all_python_files:
+              total_todos += len(parse_todos(path.read_text(encoding="utf-8", errors="replace")))
+          print(f"Scanned {len(all_python_files)} Python files; found {total_todos} TODO comments")
+
+          readme_text = README.read_text(encoding="utf-8")
+          lines = readme_text.splitlines(keepends=True)
+          title_index = next(i for i, line in enumerate(lines) if line.strip() == TITLE)
+          end_index = next(
+              i for i in range(title_index + 1, len(lines))
+              if lines[i].startswith("## ")
+          )
+
+          groups = defaultdict(list)
+          for line in lines[title_index + 1:end_index]:
+              match = ITEM_RE.match(line.rstrip("\n"))
+              if match:
+                  groups[match.group("path")].append({
+                      "path": match.group("path"),
+                      "line": int(match.group("line")),
+                      "text": match.group("text"),
+                      "raw": line.rstrip("\n"),
+                  })
+
+          for path, records in groups.items():
+              records.sort(key=lambda record: record["line"])
+
+          for path in changed_files:
+              new_text = (ROOT / path).read_text(encoding="utf-8", errors="replace")
+              new_todos = parse_todos(new_text)
+              old_text = run(["git", "show", f"origin/main:{path}"])
+              old_todos = parse_todos(old_text)
+              existing = groups.get(path, [])
+              used = set()
+              updated_group = []
+              added = []
+              updated = []
+              removed = []
+
+              for new_line, new_todo_text in new_todos:
+                  matched_index = None
+                  for index, record in enumerate(existing):
+                      if index in used:
+                          continue
+                      if normalize(record["text"]) == normalize(new_todo_text):
+                          matched_index = index
+                          break
+
+                  if matched_index is not None:
+                      used.add(matched_index)
+                      record = existing[matched_index]
+                      if record["line"] != new_line or record["text"] != new_todo_text:
+                          updated.append((record["line"], new_line, record["text"]))
+                      updated_group.append({
+                          "path": path,
+                          "line": new_line,
+                          "text": record["text"],
+                          "raw": f"- [ ] **{path}:{new_line}** - {record['text']}",
+                      })
+                  else:
+                      added.append((new_line, new_todo_text))
+                      updated_group.append({
+                          "path": path,
+                          "line": new_line,
+                          "text": new_todo_text,
+                          "raw": f"- [ ] **{path}:{new_line}** - {new_todo_text}",
+                      })
+
+              for index, record in enumerate(existing):
+                  if index not in used:
+                      removed.append(record)
+
+              groups[path] = updated_group
+              print(f"\n{path}:")
+              print(f"  old TODOs: {len(old_todos)}, new TODOs: {len(new_todos)}")
+              print(f"  added: {len(added)}, removed: {len(removed)}, line/text updates: {len(updated)}")
+              for item in added:
+                  print("  ADD", item)
+              for item in removed:
+                  print("  REMOVE", item["line"], item["text"])
+              for old_line, new_line, text in updated:
+                  print(f"  UPDATE {old_line} -> {new_line}: {text}")
+
+          all_records = []
+          for records in groups.values():
+              all_records.extend(records)
+          all_records.sort(key=lambda record: (record["path"], record["line"]))
+
+          sorted_keys = [(record["path"], record["line"]) for record in all_records]
+          assert sorted_keys == sorted(sorted_keys), "TODO list is not sorted"
+
+          item_lines = [record["raw"] for record in all_records]
+          new_lines = (
+              lines[:title_index + 1]
+              + ["\n"]
+              + [item_line + "\n" for item_line in item_lines]
+              + ["\n"]
+              + lines[end_index:]
+          )
+          new_readme_text = "".join(new_lines)
+
+          assert TITLE in new_readme_text
+          if new_readme_text != readme_text:
+              README.write_text(new_readme_text, encoding="utf-8")
+              print(f"\nREADME.md updated with {len(all_records)} TODO items")
+          else:
+              print("\nREADME.md already matches the extracted TODO list")
+          PY
+
+      - name: Commit README update
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          if git diff --cached --quiet; then
+            echo "No README changes to commit"
+          else
+            git commit -m "docs: update complete TODO list"
+          fi
+
+      - name: Remove temporary workflow
+        shell: bash
+        run: |
+          if [ -f .github/workflows/update-todos.yml ]; then
+            git rm -f .github/workflows/update-todos.yml
+          fi
+          git add -A .github/workflows/update-todos.yml
+          if git diff --cached --quiet; then
+            echo "Temporary workflow already removed"
+          else
+            git commit -m "ci: remove temporary TODO update workflow"
+          fi
+
+      - name: Push to dev
+        shell: bash
+        run: git push origin HEAD:dev
